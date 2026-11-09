@@ -22,7 +22,7 @@ STATE_STYLE = {
     "todo": ("#5b636e", None, "next"),
 }
 CHOICES = {
-    "platform": [("Upwork", "upwork"), ("Fiverr (self-host custom offer)", "fiverr")],
+    "platform": [("Upwork", "upwork"), ("Fiverr (self-host custom offer, Basic only)", "fiverr")],
     "tier": [("Basic", "basic"), ("Standard (backups, SMTP, 1 workflow)", "standard"),
              ("Premium (queue mode, alerts, Ansible handover)", "premium")],
     "source": [("Nothing to move", "none"), ("n8n Cloud", "cloud"), ("Another n8n server", "server")],
@@ -79,6 +79,8 @@ class OrderForm(ModalScreen):
         platform = self.query_one("#f-platform", Select).value
         asked = messages.library(platform).get("M0", "") if platform == "fiverr" else ""
         found = intake.parse(self.query_one("#paste", TextArea).text, intake.numbered_questions(asked))
+        if platform == "fiverr":  # the self-host custom offer is Basic only
+            found["tier"] = "basic"
         if "_alert_webhook" in found:
             self.query_one("#s-alert_webhook", Input).value = found.pop("_alert_webhook")
         for key, value in found.items():

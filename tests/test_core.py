@@ -191,7 +191,7 @@ def test_upwork_delivery_note_lists_what_the_package_has():
 
 
 def test_fiverr_delivery_is_m8():
-    note, left = handover.delivery_note(order(platform="fiverr"), REPORT.format(tier="standard"))
+    note, left = handover.delivery_note(order(platform="fiverr", tier="basic", smtp_host=""), REPORT.format(tier="basic"))
     assert "Your n8n is ready: https://n8n.kestrel.example" in note and "21/21" in note and left == []
 
 
@@ -403,7 +403,8 @@ def test_an_order_reads_only_its_own_platform_folder(platform, monkeypatch):
         if event == "open" and args and isinstance(args[0], (str, os.PathLike)):
             opened.append(os.path.abspath(os.fspath(args[0])))
     sys.addaudithook(hook)
-    o = order(platform=platform, tier="premium", alert_email="ops@kestrel.example", lab="yes")
+    tier = {"upwork": "premium", "fiverr": "basic"}[platform]  # the most each platform sells
+    o = order(platform=platform, tier=tier, alert_email="ops@kestrel.example", lab="yes")
     _workflow(o)
     monkeypatch.setattr(steps, "_remote", lambda order: FakeRemote(BUILD_OUT))
     monkeypatch.setattr(handover, "pdf", lambda md: (False, "no browser in tests"))
@@ -426,20 +427,18 @@ FIVERR_REPLY = """1. Hetzner CX32, 203.0.113.10, root with your key
 3 - Ana Silva, ana@kestrel.example
 4. Yes, n8n Cloud, 3 workflows at https://kestrel.app.n8n.cloud
 5. Gmail and Slack
-6. smtp.office365.com 587, user n8n@kestrel.example, sender n8n@kestrel.example
-7. Europe/London
-8. n/a
-9. anyone
+6. Europe/London
+7. anyone
 """
 
 
 def test_a_fiverr_reply_by_number_fills_the_order():
     asked = intake.numbered_questions(messages.library("fiverr")["M0"])
-    assert sorted(asked) == list(range(1, 10))
+    assert sorted(asked) == list(range(1, 8))
     f = intake.parse(FIVERR_REPLY, asked)
     assert (f["server_ip"], f["ssh_user"], f["provider"][:12]) == ("203.0.113.10", "root", "Hetzner CX32")
     assert f["n8n_host"] == "automations.kestrel.example" and f["owner_email"] == "ana@kestrel.example"
-    assert (f["source"], f["workflows_count"]) == ("cloud", "3") and f["smtp_host"] == "smtp.office365.com"
+    assert (f["source"], f["workflows_count"]) == ("cloud", "3") and "smtp_host" not in f
     assert f["timezone"] == "Europe/London" and f["ssh_allow"] == "any" and "alert_email" not in f
 
 
@@ -464,6 +463,7 @@ def test_the_form_reads_a_fiverr_reply_when_fiverr_is_picked():
             await pilot.pause()
             assert form.query_one("#f-n8n_host").value == "automations.kestrel.example"
             assert form.query_one("#f-server_ip").value == "203.0.113.10"
+            assert form.query_one("#f-tier").value == "basic"  # Fiverr's custom offer is Basic only
     asyncio.run(go())
 
 
@@ -475,3 +475,17 @@ def test_the_form_reads_a_fiverr_reply_when_fiverr_is_picked():
 def test_the_smtp_answer_gives_its_server_and_port(answer, host, port):
     f = intake.parse("SMTP for n8n's own e-mails: server, port, user and sender address?\n" + answer + "\n")
     assert (f["smtp_host"], f["smtp_port"]) == (host, port)
+
+
+# ---------------------------------------------------------------- what each platform sells
+@pytest.mark.parametrize("platform,tier,stopped", [
+    ("fiverr", "basic", False), ("fiverr", "standard", True), ("fiverr", "premium", True),
+    ("upwork", "basic", False), ("upwork", "premium", False),
+])
+def test_an_order_for_a_package_its_platform_doesnt_sell_stops(platform, tier, stopped):
+    r = screening.screen(order(platform=platform, tier=tier, alert_email="ops@kestrel.example"))
+    said = [t for lvl, t in r.findings if lvl == "stop" and "sells" in t]
+    assert bool(said) == stopped, r.findings
+    if stopped:
+        assert said == ["Fiverr sells Basic only: set Package to Basic"] and r.verdict == "ask"
+    assert store.TIERS["fiverr"] == {"basic": 110}

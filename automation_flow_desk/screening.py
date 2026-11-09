@@ -131,8 +131,11 @@ def screen(order, lookup_dns=True) -> Result:
             r.add("warn", "SMTP for n8n's e-mails not complete yet (server, user, password): M3")
     if order.get("tier") == "premium" and not (order.get("alert_email") or order.secrets().get("alert_webhook")):
         r.add("warn", "Premium: no destination for health alerts yet (an e-mail or a chat webhook)")
-    if order.get("platform") == "fiverr" and order.tier_rank >= 2:
-        r.add("ok", "Fiverr: the self-host custom offer; scope as agreed in the offer")
+    sold = store.TIERS.get(order.get("platform"), {})
+    if order.get("tier") not in sold:
+        names = ", ".join(t.title() for t in sold)
+        r.add("stop", f"{order.get('platform').title()} sells {names} only: set Package to "
+                      f"{names if len(sold) == 1 else 'one of them'}")
 
     if r.verdict == "go" and not missing:
         r.add("ok", "Everything the build needs is in the order.")

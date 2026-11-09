@@ -15,9 +15,9 @@ STEP_TITLES = {
     "handover": "Hand over",
     "aftercare": "Aftercare",
 }
-TIERS = {  # Upwork Project Catalog 2 (Upwork/katalog/02_n8n.md); Fiverr: the self-host custom offer
-    "upwork": {"basic": 110, "standard": 240, "premium": 390},
-    "fiverr": {"basic": 110, "standard": 240, "premium": 390},
+TIERS = {  # the packages each platform sells, and their prices
+    "upwork": {"basic": 110, "standard": 240, "premium": 390},  # Project Catalog 2 (Upwork/katalog/02_n8n.md)
+    "fiverr": {"basic": 110},  # the self-host custom offer: Basic only, offered at $100-120 (Fiverr/ozel_teklif_self_host.md)
 }
 INCLUDED_WORKFLOWS = {"basic": 0, "standard": 1, "premium": 1}  # moved and tested; each more is an add-on
 ADDON = {"workflow": 40, "oauth": 30}

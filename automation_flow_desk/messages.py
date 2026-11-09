@@ -37,10 +37,14 @@ def block_after(path, heading: str) -> str:
     return blocks[0].rstrip() if blocks else ""
 
 
+# Phrases a smaller package leaves out (" and backups", ", and health alerts"): empty is their right value.
+MAY_BE_EMPTY = {"<backups>", "<alerts>"}
+
+
 def fill(text: str, values: dict):
     """Replace <placeholders> (case-insensitive keys); returns (text, [placeholders left])."""
     for key, val in values.items():
-        if val:
+        if val or (val == "" and key.lower() in MAY_BE_EMPTY):
             text = re.sub(re.escape(key), lambda _m, v=str(val): v, text, flags=re.I)
     left = sorted({p for p in re.findall(r"<[^<>\n]{1,60}>", text)} - LITERAL)
     return text, left

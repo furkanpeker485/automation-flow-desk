@@ -1,7 +1,7 @@
 # Turnkey Flows · Automation-Flow Desk
 
 A console app that runs every **self-hosted n8n** order from Upwork (Project Catalog 2) and Fiverr (the self-host custom
-offer) in **five steps**, on **macOS, Linux and Windows**. The server is built by **Ansible**, on the client's server
+offer, Basic only) in **five steps**, on **macOS, Linux and Windows**. The server is built by **Ansible**, on the client's server
 itself, so nothing but Python and SSH is needed on your laptop. You press a button, read what it found, and paste the
 message it prepared to the client; it does the work over SSH and fills every document. Your orders follow you from
 laptop to laptop, encrypted.
@@ -44,7 +44,7 @@ order's platform folder, `Upwork/` or `Fiverr/`), your encrypted data, and the a
 ## Upwork and Fiverr
 
 Both work end to end. An Upwork order (Project Catalog 2) uses only `Upwork/`: its messages, delivery note and retainer
-offer. A Fiverr order (the self-host custom offer) uses only `Fiverr/`: its messages (M0, the questions before the
+offer. A Fiverr order (the self-host custom offer, Basic only: screening stops any other package) uses only `Fiverr/`: its messages (M0, the questions before the
 offer), its delivery message M8 and its custom offers. The tests prove neither ever opens the other's files. **New
 order** reads Upwork's requirements page, or a Fiverr client's reply to M0 by number (Platform: Fiverr).
 
