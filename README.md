@@ -9,6 +9,8 @@ laptop to laptop, encrypted.
 The sister app for SMTP-relay orders is [Relay Desk](https://github.com/furkanpeker485/smtp-relay-desk); both work the
 same way and can share one GitHub token.
 
+![Automation-Flow Desk: one order, five steps, the build's log and the message to send](docs/img/desk.svg)
+
 ## On any laptop
 
 You need **Python 3.9+** and **git** (macOS: `brew install python git` · Linux: `sudo apt install python3 python3-venv
