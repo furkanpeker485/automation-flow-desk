@@ -1,6 +1,10 @@
 """Paste the client's answers (the Upwork / Fiverr requirements page) → the order's fields. Best effort: each answer is
 matched to its question by keywords, then values are pulled out (IPv4, host names, e-mails, numbers). You check the form.
-A webhook URL found in the answers comes back as "_alert_webhook": the app keeps it with the order's secrets."""
+A webhook URL found in the answers comes back as "_alert_webhook": the app keeps it with the order's secrets.
+
+Two shapes of answers: Upwork's requirements page (each question, then its answer) and a Fiverr reply to the numbered
+questions we sent (M0 in Fiverr/Musteri_Mesajlari.md): "1. …", "2. …". The numbers are matched to that message's own
+questions, read from the file, so editing the message keeps the parsing right."""
 import re
 
 IPV4 = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
@@ -44,13 +48,47 @@ def split(text: str):
     return blocks
 
 
+NUMBERED = re.compile(r"^\s*(\d{1,2})\s*[.):\-]\s*(.*)$")
+
+
+def numbered_questions(message: str) -> dict:
+    """{number: question text} from a message of numbered questions (the ones the intake knows)."""
+    out = {}
+    for line in (message or "").splitlines():
+        m = NUMBERED.match(line)
+        if m and any(k in m.group(2).lower() for _, keys in QUESTIONS for k in keys):
+            out[int(m.group(1))] = m.group(2).strip()
+    return out
+
+
+def numbered_answers(text: str, questions: dict):
+    """[(question, answer)] from a reply that answers by number; the questions' own lines (when our message was pasted
+    too) are skipped, and a line without a number continues the answer above it."""
+    out, cur, buf = [], None, []
+    for line in text.splitlines():
+        m = NUMBERED.match(line)
+        if m and int(m.group(1)) in questions:
+            if cur is not None and buf:
+                out.append((questions[cur], "\n".join(buf).strip()))
+            body = m.group(2).strip()
+            own = questions[int(m.group(1))]
+            cur, buf = (None, []) if body[:30] and own.startswith(body[:30]) else (int(m.group(1)), [body])
+        elif cur is not None and line.strip():
+            buf.append(line.strip())
+    if cur is not None and buf:
+        out.append((questions[cur], "\n".join(buf).strip()))
+    return out
+
+
 def _no(a: str) -> bool:
     return bool(re.match(r"\s*(no|none|n/a|nope|not)\b", a, re.I))
 
 
-def parse(text: str) -> dict:
+def parse(text: str, questions: dict = None) -> dict:
+    """The order's fields from a pasted page; questions: {number: text} of the numbered message the client answered."""
     out = {}
-    for q, a in split(text):
+    blocks = numbered_answers(text, questions) if questions else []
+    for q, a in (blocks or split(text)):
         low = q.lower()
         field = next((f for f, keys in QUESTIONS if any(k in low for k in keys)), None)
         if not a or not field:

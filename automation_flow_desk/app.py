@@ -11,7 +11,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Footer, Input, Label, ListItem, ListView, RichLog, Select, Static, TextArea
 
-from . import config, github, intake, steps, store, sync, system, vault
+from . import config, github, intake, messages, steps, store, sync, system, vault
 from .setup_screens import CreateVaultScreen, SignInScreen, UnlockScreen
 
 STATE_STYLE = {
@@ -76,7 +76,9 @@ class OrderForm(ModalScreen):
 
     @on(Button.Pressed, "#fill")
     def fill(self):
-        found = intake.parse(self.query_one("#paste", TextArea).text)
+        platform = self.query_one("#f-platform", Select).value
+        asked = messages.library(platform).get("M0", "") if platform == "fiverr" else ""
+        found = intake.parse(self.query_one("#paste", TextArea).text, intake.numbered_questions(asked))
         if "_alert_webhook" in found:
             self.query_one("#s-alert_webhook", Input).value = found.pop("_alert_webhook")
         for key, value in found.items():
@@ -182,6 +184,7 @@ class AutomationFlowDesk(App):
         try:
             if not github.signed_in():
                 await self.push_screen_wait(SignInScreen())
+            await asyncio.to_thread(github.ensure_gig, log)
             await asyncio.to_thread(github.ensure_data, log)
         except Exception as e:  # noqa: BLE001 — offline, or GitHub refused: work locally and say so
             self.sync_note = "offline"

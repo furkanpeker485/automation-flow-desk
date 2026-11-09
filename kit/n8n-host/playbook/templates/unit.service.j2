@@ -1,8 +1,0 @@
-[Unit]
-Description={{ item.what }}
-After=docker.service
-Requires=docker.service
-
-[Service]
-Type=oneshot
-ExecStart={{ item.run }}

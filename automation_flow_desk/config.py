@@ -3,8 +3,10 @@
 - HOME: Automation-Flow Desk's own folder on this laptop (~/.automation-flow-desk, or %LOCALAPPDATA%\\AutomationFlowDesk
   on Windows; AUTOMATION_FLOW_DESK_HOME wins). It holds the working copy of your orders and the checkout of the encrypted
   data branch.
-- KIT: what the app sends and runs (the server tool n8n-host with its Ansible playbook, every message, the runbook),
-  inside the app's own repo, so it updates with the app; AUTOMATION_FLOW_DESK_KIT points at another copy (tests).
+- GIG: the gig repo (smtp-relay-gig: every service of the freelance work, Upwork and Fiverr kept apart), fetched by the
+  app itself; AUTOMATION_FLOW_DESK_GIG points at another checkout (development, tests). This app reads only its service's
+  folder, "2. Automation-Flow (n8n & Ansible)": Tools/ (what every order uses: n8n-host and its Ansible playbook, the
+  runbook template) and, for each order, its own platform's folder, Upwork/ or Fiverr/, never the other.
 """
 import os
 import sys
@@ -29,13 +31,35 @@ APP_REPO = "automation-flow-desk"
 DATA_BRANCH = "automation-flow-desk-data"
 
 APP_DIR = Path(__file__).resolve().parents[1]
-KIT = Path(os.environ.get("AUTOMATION_FLOW_DESK_KIT") or APP_DIR / "kit")
-TOOL_DIR = KIT / "n8n-host"         # the server tool and its Ansible playbook
-MESSAGES = KIT / "messages.md"
-RUNBOOK = KIT / "runbook.md"
-RUNBOOK_CSS = KIT / "runbook.css"
-DELIVERY_NOTE = KIT / "delivery-note.md"
-OFFERS = KIT / "offers.md"
+GIG_REPO = "smtp-relay-gig"
+REPO = Path(os.environ.get("AUTOMATION_FLOW_DESK_GIG") or HOME / "gig")
+SERVICE = REPO / "2. Automation-Flow (n8n & Ansible)"
+TOOLS = SERVICE / "Tools"
+TOOL_DIR = TOOLS / "n8n-host"         # the server tool and its Ansible playbook
+RUNBOOK = TOOLS / "Rehberler" / "Runbook_Sablonu.md"
+RUNBOOK_CSS = TOOLS / "Rehberler" / "kaynak" / "runbook.css"
+PLATFORMS = {"upwork": "Upwork", "fiverr": "Fiverr"}
+
+
+def platform_dir(platform: str) -> Path:
+    """The order's own platform folder: Upwork/ for an Upwork order, Fiverr/ for a Fiverr one, nothing else."""
+    if platform not in PLATFORMS:
+        raise ValueError(f"Unknown platform '{platform}': upwork or fiverr.")
+    return SERVICE / PLATFORMS[platform]
+
+
+def messages_file(platform: str) -> Path:
+    return platform_dir(platform) / "Musteri_Mesajlari.md"
+
+
+def offer_file(platform: str) -> Path:
+    return platform_dir(platform) / "ozel_teklif_bakim.md"
+
+
+def delivery_note_file() -> Path:
+    """Upwork's delivery note (a Fiverr order is delivered with its M8 message)."""
+    return platform_dir("upwork") / "teslim_notu.md"
+
 
 SSH_DIR = Path.home() / ".ssh"
 SSH_KEY = SSH_DIR / "id_ed25519"

@@ -373,17 +373,20 @@ def handover_step(order, log=print):
 def aftercare(order, log=print):
     findings, msgs = [], []
     delivered = order.get("delivered_at")
-    if order.get("platform") == "upwork" and delivered:
-        end = datetime.strptime(delivered, "%Y-%m-%d") + timedelta(days=14)
-        days = (end - datetime.utcnow()).days
-        findings.append(("ok" if days >= 0 else "warn",
-                         f"Warranty ends {end:%Y-%m-%d} ({days} days left)" if days >= 0 else
-                         f"Warranty ended {end:%Y-%m-%d}: further work is a separate contract"))
-        msgs.append(("Monitoring retainer offer", messages.block_after(config.OFFERS, "## Upwork")))
+    if order.get("platform") == "upwork":  # the platform alone decides: never the other platform's texts
+        if delivered:
+            end = datetime.strptime(delivered, "%Y-%m-%d") + timedelta(days=14)
+            days = (end - datetime.utcnow()).days
+            findings.append(("ok" if days >= 0 else "warn",
+                             f"Warranty ends {end:%Y-%m-%d} ({days} days left)" if days >= 0 else
+                             f"Warranty ended {end:%Y-%m-%d}: further work is a separate contract"))
+        else:
+            findings.append(("warn", "Not handed over yet: the 14-day warranty starts at delivery."))
+        msgs.append(("Monitoring retainer offer", messages.first_block(config.offer_file("upwork"))))
     else:
         findings.append(("ok", "Fiverr: every job after delivery is a custom offer (M9)."))
         msgs.append(("Monthly maintenance offer",
-                     messages.fill(messages.block_after(config.OFFERS, "## Fiverr"), messages.values(order))[0]))
+                     messages.fill(messages.first_block(config.offer_file("fiverr")), messages.values(order))[0]))
         msgs.append(("M9 · A question after delivery", messages.render("M9", order)[0]))
     if order.get("retainer") == "yes" and order.get("server_ip"):
         log("→ monthly check on the server")

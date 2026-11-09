@@ -53,10 +53,7 @@ def runbook(order, report: str = "") -> tuple:
     workers = re.search(r"(\d+) worker", queue)
     conc = re.search(r"(\d+) executions", queue)
     allow = order.get("ssh_allow") or "any"
-    support = ("Message me on Upwork: I reply within one business day. The 14-day configuration warranty covers "
-               "defects in what I built; after it, an optional monthly retainer or per-incident work."
-               if order.get("platform") == "upwork" else
-               "Message me on Fiverr: I reply within one business day. Work after delivery goes through a custom offer.")
+    support = messages.support_line(order.get("platform"))
     fill = {
         "<Company>": order.get("company") or order.get("client"),
         "<date>": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
@@ -94,7 +91,7 @@ def delivery_note(order, report: str = "") -> tuple:
         return messages.render("M8", order, {"<X/Y>": rows.get("Checks") or order.get("checks"),
                                              "<version>": rows.get("n8n") or order.get("n8n_version"),
                                              "<backups>": backups})
-    t = _strip_comment(config.DELIVERY_NOTE.read_text(encoding="utf-8"))
+    t = _strip_comment(config.delivery_note_file().read_text(encoding="utf-8"))
     checks = rows.get("Checks") or order.get("checks") or "<N>/<N>"
     lines = {
         "<backups line>": f"• Nightly backups (02:30 UTC, 14 days kept), with a restore test that brought a backup back: "

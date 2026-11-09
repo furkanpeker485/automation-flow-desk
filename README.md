@@ -25,17 +25,28 @@ Then start it:
 |---|---|
 | `./automation-flow-desk/automation-flow-desk` | `automation-flow-desk\automation-flow-desk.cmd` |
 
-The first start sets up its own Python environment. After that it updates itself, and your encrypted data, by itself.
+The first start sets up its own Python environment. After that it fetches and updates by itself: the gig repo
+(`smtp-relay-gig`, all of the freelance work; this app reads only its `2. Automation-Flow (n8n & Ansible)/` folder:
+`Tools/` for what every order uses, n8n-host and its Ansible playbook and the runbook template, and per order only that
+order's platform folder, `Upwork/` or `Fiverr/`), your encrypted data, and the app itself.
 
 ### First run on a laptop (two screens, once)
 
 1. **Sign in to GitHub.** Already use Relay Desk on this laptop? On GitHub, edit its token (Settings → Developer
-   settings → Fine-grained tokens) and add `automation-flow-desk` under Repository access, then press **Use Relay
-   Desk's sign-in**. Otherwise make a fine-grained token: owner `furkanpeker485`, expiration 1 year, **Only select
-   repositories** → `automation-flow-desk`, **Permissions → Contents: Read and write** (Metadata read-only comes by
-   itself). Paste it; it goes into this laptop's keychain.
+   settings → Fine-grained tokens) and add `automation-flow-desk` under Repository access (it already reaches
+   `smtp-relay-gig`), then press **Use Relay Desk's sign-in**. Otherwise make a fine-grained token: owner
+   `furkanpeker485`, expiration 1 year, **Only select repositories** → `automation-flow-desk` **and** `smtp-relay-gig`,
+   **Permissions → Contents: Read and write** (Metadata read-only comes by itself). Paste it; it goes into this laptop's
+   keychain.
 2. **Your passphrase.** On the first laptop you choose it and get a **recovery key**, shown once (keep it in your password
    manager). On every other laptop you type the passphrase (or the recovery key) once.
+
+## Upwork and Fiverr
+
+Both work end to end. An Upwork order (Project Catalog 2) uses only `Upwork/`: its messages, delivery note and retainer
+offer. A Fiverr order (the self-host custom offer) uses only `Fiverr/`: its messages (M0, the questions before the
+offer), its delivery message M8 and its custom offers. The tests prove neither ever opens the other's files. **New
+order** reads Upwork's requirements page, or a Fiverr client's reply to M0 by number (Platform: Fiverr).
 
 ## Your five steps
 
@@ -54,7 +65,7 @@ s sync · q quit. Without the app: `automation-flow-desk list`, `automation-flow
 What stays with you, on purpose: every click on Upwork and Fiverr (both forbid bots on accounts), talking with the
 client, and what only the client can do (the DNS record, their provider's firewall, n8n Cloud's API key, OAuth apps).
 
-## What the packages build (`kit/n8n-host`)
+## What the packages build (`Tools/n8n-host` in the gig repo)
 
 | | Basic | Standard | Premium |
 |---|---|---|---|

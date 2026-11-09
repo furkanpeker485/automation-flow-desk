@@ -15,7 +15,7 @@ import pytest
 
 from automation_flow_desk import config, handover, intake, messages, screening, steps, store
 
-KIT = config.KIT
+TOOLS = config.TOOLS
 
 
 @pytest.fixture(autouse=True)
@@ -56,8 +56,11 @@ REPORT = """# n8n server report: n8n.kestrel.example
 
 
 # ---------------------------------------------------------------- messages (kit/messages.md)
-def test_every_message_is_read():
-    assert {f"M{i}" for i in range(1, 11)} <= set(messages.library())
+@pytest.mark.parametrize("platform", ["upwork", "fiverr"])
+def test_every_message_is_read_from_its_own_platform(platform):
+    assert {f"M{i}" for i in range(1, 11)} <= set(messages.library(platform))
+    other = {"upwork": "fiverr", "fiverr": "upwork"}[platform]
+    assert other not in config.messages_file(platform).read_text(encoding="utf-8").lower()
 
 
 def test_m1_is_filled_with_the_address_the_ip_and_the_key(monkeypatch):
@@ -197,11 +200,11 @@ def test_the_premium_zip_carries_the_playbook_and_no_secret(home):
     conf = home / "host.conf.example"
     conf.write_text(handover.host_conf_example(o))
     assert "SMTP_PASS=\n" in conf.read_text() and "pw" not in conf.read_text().split("SMTP_PASS=")[1]
-    (KIT / "n8n-host" / "__pycache__").mkdir(exist_ok=True)
+    (TOOLS / "n8n-host" / "__pycache__").mkdir(exist_ok=True)
     try:
-        z = handover.bundle(o, [(conf, "ansible-playbook/host.conf.example"), (KIT / "n8n-host", "ansible-playbook")])
+        z = handover.bundle(o, [(conf, "ansible-playbook/host.conf.example"), (TOOLS / "n8n-host", "ansible-playbook")])
     finally:
-        shutil.rmtree(KIT / "n8n-host" / "__pycache__", ignore_errors=True)
+        shutil.rmtree(TOOLS / "n8n-host" / "__pycache__", ignore_errors=True)
     names = zipfile.ZipFile(z).namelist()
     assert "ansible-playbook/n8n-host" in names and "ansible-playbook/playbook/site.yml" in names
     assert "ansible-playbook/host.conf.example" in names and not any("__pycache__" in n for n in names)
@@ -329,7 +332,7 @@ def test_workflows_come_from_the_cloud_api_page_by_page(home):
 
 # ---------------------------------------------------------------- the server tool
 def test_the_server_tool_is_valid_bash_and_lints_clean():
-    tool = KIT / "n8n-host" / "n8n-host"
+    tool = TOOLS / "n8n-host" / "n8n-host"
     assert os.access(tool, os.X_OK)
     if shutil.which("bash"):
         subprocess.run(["bash", "-n", str(tool)], check=True)
@@ -340,7 +343,7 @@ def test_the_server_tool_is_valid_bash_and_lints_clean():
 
 def test_the_playbook_uses_only_builtin_modules():
     yaml = pytest.importorskip("yaml")
-    play = yaml.safe_load((KIT / "n8n-host" / "playbook" / "site.yml").read_text())[0]
+    play = yaml.safe_load((TOOLS / "n8n-host" / "playbook" / "site.yml").read_text())[0]
     modules = {k for t in play["tasks"] for k in t if "." in k}
     assert modules and all(m.startswith("ansible.builtin.") for m in modules), modules
     assert all(t.get("no_log") for t in play["tasks"] if "env" in t.get("name", "").lower() or ".env" in json.dumps(t))
@@ -384,4 +387,81 @@ def test_form_fill_from_paste_keeps_the_webhook_secret():
             assert form.query_one("#f-n8n_host").value == "automations.kestrel.example"
             assert form.query_one("#s-alert_webhook").value.startswith("https://hooks.slack.com/")
             assert form.query_one("#f-source").value == "cloud"
+    asyncio.run(go())
+
+
+# ---------------------------------------------------------------- Upwork and Fiverr never mix
+@pytest.mark.parametrize("platform", ["upwork", "fiverr"])
+def test_an_order_reads_only_its_own_platform_folder(platform, monkeypatch):
+    """Every step of an order, from screening to aftercare: no file of the other platform is ever opened."""
+    import sys
+    other = config.SERVICE / config.PLATFORMS[{"upwork": "fiverr", "fiverr": "upwork"}[platform]]
+    mine = config.SERVICE / config.PLATFORMS[platform]
+    opened = []
+
+    def hook(event, args):
+        if event == "open" and args and isinstance(args[0], (str, os.PathLike)):
+            opened.append(os.path.abspath(os.fspath(args[0])))
+    sys.addaudithook(hook)
+    o = order(platform=platform, tier="premium", alert_email="ops@kestrel.example", lab="yes")
+    _workflow(o)
+    monkeypatch.setattr(steps, "_remote", lambda order: FakeRemote(BUILD_OUT))
+    monkeypatch.setattr(handover, "pdf", lambda md: (False, "no browser in tests"))
+    start = len(opened)
+    steps.screen(o, log=lambda l: None)
+    steps.build(o, log=lambda l: None)
+    r = steps.handover_step(store.load(o.slug), log=lambda l: None)
+    a = steps.aftercare(store.load(o.slug), log=lambda l: None)
+    seen = opened[start:]
+    assert not [p for p in seen if p.startswith(str(other))], "opened the other platform's files"
+    assert any(p.startswith(str(mine)) for p in seen), "read nothing from its own platform"
+    note = dict(r["messages"])["Delivery message (paste with the zip)"]
+    assert ("Upwork" in note) == (platform == "upwork")
+    assert (("custom offer" in " ".join(t for _, t in a["messages"])) == (platform == "fiverr"))
+
+
+# ---------------------------------------------------------------- a Fiverr reply, answered by number (M0)
+FIVERR_REPLY = """1. Hetzner CX32, 203.0.113.10, root with your key
+2) automations.kestrel.example - our agency Pixel & Co does DNS
+3 - Ana Silva, ana@kestrel.example
+4. Yes, n8n Cloud, 3 workflows at https://kestrel.app.n8n.cloud
+5. Gmail and Slack
+6. smtp.office365.com 587, user n8n@kestrel.example, sender n8n@kestrel.example
+7. Europe/London
+8. n/a
+9. anyone
+"""
+
+
+def test_a_fiverr_reply_by_number_fills_the_order():
+    asked = intake.numbered_questions(messages.library("fiverr")["M0"])
+    assert sorted(asked) == list(range(1, 10))
+    f = intake.parse(FIVERR_REPLY, asked)
+    assert (f["server_ip"], f["ssh_user"], f["provider"][:12]) == ("203.0.113.10", "root", "Hetzner CX32")
+    assert f["n8n_host"] == "automations.kestrel.example" and f["owner_email"] == "ana@kestrel.example"
+    assert (f["source"], f["workflows_count"]) == ("cloud", "3") and f["smtp_host"] == "smtp.office365.com"
+    assert f["timezone"] == "Europe/London" and f["ssh_allow"] == "any" and "alert_email" not in f
+
+
+def test_our_own_questions_pasted_with_the_reply_are_skipped():
+    asked = intake.numbered_questions(messages.library("fiverr")["M0"])
+    pasted = messages.library("fiverr")["M0"] + "\n\n" + FIVERR_REPLY
+    assert intake.parse(pasted, asked)["n8n_host"] == "automations.kestrel.example"
+
+
+def test_the_form_reads_a_fiverr_reply_when_fiverr_is_picked():
+    from automation_flow_desk.app import AutomationFlowDesk, OrderForm
+
+    async def go():
+        app = AutomationFlowDesk()
+        async with app.run_test(size=(160, 60)) as pilot:
+            form = OrderForm()
+            app.push_screen(form)
+            await pilot.pause()
+            form.query_one("#f-platform").value = "fiverr"
+            form.query_one("#paste").text = FIVERR_REPLY
+            form.fill()
+            await pilot.pause()
+            assert form.query_one("#f-n8n_host").value == "automations.kestrel.example"
+            assert form.query_one("#f-server_ip").value == "203.0.113.10"
     asyncio.run(go())

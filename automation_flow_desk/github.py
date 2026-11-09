@@ -1,6 +1,6 @@
 """GitHub: your sign-in (a fine-grained token, kept in this laptop's keychain), and every git operation the app does for
-you: keep the encrypted data branch in sync, update the app itself (the kit, the server tool and every text the app
-sends, comes with it). The token reaches git only
+you: fetch the gig repo (the server tool and every text the app sends), keep the encrypted data branch in sync, update
+the app itself. The token reaches git only
 through its environment (an HTTP header), never a command line or a file."""
 import base64
 import json
@@ -100,7 +100,7 @@ def verify(user: str, tok: str) -> list:
         return [f"GitHub refused the token ({e.code}). Check it was copied whole and hasn't expired."]
     except OSError as e:
         return [f"Can't reach GitHub: {e}"]
-    for repo in (config.APP_REPO,):
+    for repo in (config.APP_REPO, config.GIG_REPO):
         try:
             api(f"/repos/{config.GITHUB_OWNER}/{repo}", tok)
         except urllib.error.HTTPError:
@@ -130,6 +130,17 @@ def git(*args, cwd=None, check=True) -> str:
 def url(repo: str) -> str:
     return f"https://github.com/{config.GITHUB_OWNER}/{repo}.git"
 
+
+
+def ensure_gig(log=print):
+    """The gig repo (Tools/ and each platform's texts): cloned the first time, updated after."""
+    if os.environ.get("AUTOMATION_FLOW_DESK_GIG"):
+        return
+    if (config.REPO / ".git").exists():
+        git("pull", "--ff-only", "-q", cwd=config.REPO, check=False)
+    else:
+        log(f"→ fetching {config.GIG_REPO}")
+        git("clone", "-q", "--depth", "1", url(config.GIG_REPO), str(config.REPO))
 
 
 def ensure_data(log=print, remote: str = None):
