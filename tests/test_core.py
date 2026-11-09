@@ -111,23 +111,23 @@ def test_a_record_pointing_elsewhere_asks_for_m2(monkeypatch):
 
 
 # ---------------------------------------------------------------- intake (paste the requirements page)
-UPWORK_ANSWERS = """Your server: the hoster and plan name, its IP, and how you'll give me SSH access (root or a sudo user).
+UPWORK_ANSWERS = """Your server: the hoster and plan name, its IP, and how you'll give me SSH access (root or a sudo user). Ubuntu 24.04, 2+ vCPU, 4 GB RAM (Advanced: 8 GB), 30 GB disk.
 Hetzner CX32, IP 203.0.113.10, user deploy (sudo), your key is added
-Which address should n8n use (e.g. n8n.yourcompany.com), and who controls its DNS?
+Which address should n8n use (e.g. n8n.yourcompany.com), and who controls that domain's DNS?
 automations.kestrel.example, our agency Pixel & Co manages DNS
 E-mail and name for n8n's owner account (your first login)?
 Ana Silva, ana@kestrel.example
-Are you moving from n8n Cloud or another n8n? If yes, how many workflows?
+Are you moving from n8n Cloud or another n8n? If yes, how many workflows, and its address (like https://yourname.app.n8n.cloud)?
 Yes, n8n Cloud, about 4 workflows at https://kestrel.app.n8n.cloud
-Which services will your workflows connect to?
+Which services will your workflows connect to (Google, Microsoft, Slack, HubSpot...)?
 HubSpot, Gmail, Slack
-SMTP for n8n's own e-mails: server, port, user and sender address?
+SMTP for n8n's own e-mails (Standard and Advanced): server, port, user and sender address? The password goes in our messages, never here. Or say none.
 smtp.office365.com 587, user n8n@kestrel.example, sender n8n@kestrel.example
-Time zone for your workflows' schedules?
+Time zone for your workflows' schedules (e.g. Europe/London)?
 Europe/London
-Premium: where should health alerts go?
+Advanced: where should health alerts go (an e-mail, and/or a Slack, Discord or Teams webhook)? Others: write n/a.
 ops@kestrel.example and https://hooks.slack.com/services/T000/B000/XXXX
-Who may reach SSH (an IP range, or anyone)?
+Who may reach SSH on the server: an IP range (e.g. your office 203.0.113.0/24), or anyone?
 198.51.100.0/24
 """
 
@@ -146,8 +146,11 @@ def test_paste_fills_the_order():
 
 
 def test_no_answers_stay_empty():
-    f = intake.parse("Are you moving from n8n Cloud or another n8n? If yes, how many workflows?\nNo, starting fresh\n"
-                     "SMTP for n8n's own e-mails: server, port, user and sender address?\nnone\n")
+    f = intake.parse("Are you moving from n8n Cloud or another n8n? If yes, how many workflows, and its address?\n"
+                     "No, starting fresh\nSMTP for n8n's own e-mails (Standard and Advanced): server, port, user and "
+                     "sender address? The password goes in our messages, never here. Or say none.\nnone\n"
+                     "Advanced: where should health alerts go (an e-mail, and/or a Slack, Discord or Teams webhook)? "
+                     "Others: write n/a.\nn/a\n")
     assert f == {"source": "none"}
 
 
