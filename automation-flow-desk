@@ -1,0 +1,6 @@
+#!/bin/sh
+# Automation-Flow Desk on macOS and Linux (Windows: automation-flow-desk.cmd). Everything else is in bootstrap.py.
+HERE="$(cd "$(dirname "$0")" && pwd)"
+PY="$(command -v python3 || command -v python)"
+[ -n "$PY" ] || { echo "Python 3.9+ is needed: macOS 'brew install python', Linux 'sudo apt install python3 python3-venv'"; exit 1; }
+exec "$PY" "$HERE/bootstrap.py" "$@"

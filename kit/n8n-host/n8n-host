@@ -1,0 +1,637 @@
+#!/usr/bin/env bash
+# n8n-host — production n8n on one Ubuntu server: PostgreSQL, HTTPS (Caddy), and per package nightly backups with a
+# restore test (Standard), queue mode with workers and Redis plus health alerts (Premium).
+#
+# The server is built by the Ansible playbook next to this file (playbook/site.yml), run on the server itself, so
+# the setup is repeatable and can be handed over. Every step is safe to re-run.
+#
+# Usage:
+#   sudo ./n8n-host deploy            build or update the server (asks for missing answers)
+#   sudo n8n-host verify              every check again (exit 0 = all passed)
+#   sudo n8n-host status              containers, versions, certificate, last backup
+#   sudo n8n-host report              rewrite the handover report
+#   sudo n8n-host backup              a backup now
+#   sudo n8n-host restore-test        restore the latest backup into a scratch database and compare it
+#   sudo n8n-host restore [file]      safety backup → restore a backup (the latest if no file) → verify
+#   sudo n8n-host upgrade [version]   backup → new n8n version (latest stable if none) → verify
+#   sudo n8n-host import              import the workflow files in /opt/n8n/import
+#   sudo n8n-host alert-test          send a test alert (Premium)
+#   sudo n8n-host smtp-test [to]      log in to the SMTP server n8n uses (and send a test e-mail to [to])
+#   sudo n8n-host help
+#   (after the first deploy the tool is installed as /usr/local/sbin/n8n-host)
+#
+# Answers are kept in /opt/n8n/host.conf (root only).
+
+set -Eeuo pipefail
+
+TOOL_VERSION="1.0.0"  # not VERSION: /etc/os-release sets that
+BASE="/opt/n8n"
+CONF="$BASE/host.conf"
+STATE="$BASE/.state"
+HANDOFF="$BASE/handoff"
+LIB="/usr/local/lib/n8n-host"
+LOG="/var/log/n8n-host.log"
+ASSUME_YES="${ASSUME_YES:-0}"
+FORCE="${FORCE:-0}"
+HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+
+# ----------------------------------------------------------------------------- ui
+
+if [[ -t 1 ]]; then
+  C_B=$'\e[1m'; C_DIM=$'\e[2m'; C_R=$'\e[31m'; C_G=$'\e[32m'; C_Y=$'\e[33m'; C_C=$'\e[36m'; C_0=$'\e[0m'
+else
+  C_B=""; C_DIM=""; C_R=""; C_G=""; C_Y=""; C_C=""; C_0=""
+fi
+
+log()   { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >>"$LOG" 2>/dev/null || true; }
+say()   { printf '%s\n' "$*"; log "$*"; }
+head1() { printf '\n%s━━ %s ━━%s\n' "$C_B$C_C" "$*" "$C_0"; log "== $*"; }
+ok()    { printf '  %s✓%s %s\n' "$C_G" "$C_0" "$*"; log "ok: $*"; }
+info()  { printf '  %s·%s %s\n' "$C_DIM" "$C_0" "$*"; log "info: $*"; }
+warn()  { printf '  %s!%s %s\n' "$C_Y" "$C_0" "$*"; log "warn: $*"; }
+fail()  { printf '  %s✗%s %s\n' "$C_R" "$C_0" "$*" >&2; log "FAIL: $*"; }
+die()   { fail "$*"; exit 1; }
+
+trap 'rc=$?; [[ $BASH_SUBSHELL -eq 0 ]] && fail "Unexpected error on line $LINENO (exit $rc). Details: $LOG"' ERR
+
+ask() { # ask VAR "Question" "default"
+  local __var="$1" __q="$2" __def="${3:-}" __ans
+  if [[ -n "${!__var:-}" ]]; then return 0; fi
+  if [[ "$ASSUME_YES" == 1 ]]; then printf -v "$__var" '%s' "$__def"; return 0; fi
+  [[ -t 0 ]] || die "Missing value for $__var and no terminal to ask. Set it in $CONF or the environment."
+  if [[ -n "$__def" ]]; then read -r -p "  $__q [$__def]: " __ans; __ans="${__ans:-$__def}"
+  else read -r -p "  $__q: " __ans; fi
+  printf -v "$__var" '%s' "$__ans"
+}
+
+# ------------------------------------------------------------------------- config
+
+CONF_KEYS=(TIER N8N_HOST PUBLIC_IP LE_EMAIL TLS_MODE SERVER_TZ SSH_ALLOW WORKERS WORKER_CONCURRENCY KEEP_DAYS
+  N8N_VERSION PG_VERSION REDIS_VERSION CADDY_VERSION DB_PASSWORD ENCRYPTION_KEY
+  SMTP_HOST SMTP_PORT SMTP_USER SMTP_PASS SMTP_SENDER ALERT_EMAIL ALERT_WEBHOOK
+  OWNER_EMAIL OWNER_FIRST OWNER_LAST OWNER_PASSWORD)
+
+load_conf() {
+  if [[ -f "$CONF" ]]; then
+    # the environment wins over the file: re-running deploy with a new answer changes it
+    local k; declare -A env_now=()
+    for k in "${CONF_KEYS[@]}"; do [[ -n "${!k:-}" ]] && env_now[$k]="${!k}"; done
+    # shellcheck disable=SC1090
+    . "$CONF"
+    for k in "${!env_now[@]}"; do printf -v "$k" '%s' "${env_now[$k]}"; done
+  fi
+  return 0
+}
+
+save_conf() {
+  install -d -m 711 "$BASE"
+  local k tmp; tmp="$(mktemp "$BASE/.host.conf.XXXX")"
+  { echo "# n8n-host answers ($(date -u +%F)); root only. Change a value, then: sudo n8n-host deploy"
+    for k in "${CONF_KEYS[@]}"; do printf "%s=%q\n" "$k" "${!k:-}"; done; } >"$tmp"
+  chmod 600 "$tmp"; mv "$tmp" "$CONF"
+}
+
+rand() { openssl rand -hex "$1"; }
+
+owner_password() { # n8n wants 8–64 characters with a number and a capital letter
+  printf '%s%s%s' "$(openssl rand -base64 18 | tr -dc 'A-Za-z0-9' | head -c 16)" "Q7" "x"
+}
+
+collect_answers() {
+  load_conf
+  ask TIER "Package (basic | standard | premium)" "standard"
+  [[ "$TIER" =~ ^(basic|standard|premium)$ ]] || die "Package must be basic, standard or premium."
+  ask N8N_HOST "n8n's address (e.g. n8n.yourcompany.com)" ""
+  [[ "$N8N_HOST" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$ ]] || die "'$N8N_HOST' isn't a valid host name."
+  ask LE_EMAIL "E-mail for Let's Encrypt's expiry notices" "admin@${N8N_HOST#*.}"
+  ask TLS_MODE "Certificate (letsencrypt | internal: lab only)" "letsencrypt"
+  ask SERVER_TZ "Time zone" "UTC"
+  [[ -f "/usr/share/zoneinfo/$SERVER_TZ" ]] || die "Unknown time zone '$SERVER_TZ'."
+  ask SSH_ALLOW "Who may reach SSH (CIDR, or any)" "any"
+  ask OWNER_EMAIL "E-mail of n8n's owner account" "$LE_EMAIL"
+  ask OWNER_FIRST "Owner's first name" "Admin"
+  ask OWNER_LAST "Owner's last name" "n8n"
+  ask SMTP_HOST "SMTP server for n8n's own e-mails (blank: none)" ""
+  if [[ -n "$SMTP_HOST" ]]; then
+    ask SMTP_PORT "SMTP port (587 STARTTLS, 465 TLS)" "587"
+    ask SMTP_USER "SMTP user" ""
+    ask SMTP_SENDER "Sender address" "${SMTP_USER}"
+    [[ -n "${SMTP_PASS:-}" || ! -t 0 ]] || { read -r -s -p "  SMTP password: " SMTP_PASS; echo; }
+    [[ "${SMTP_PASS:-}" != *"'"* ]] || die "The SMTP password can't contain a single quote (')."
+  fi
+  if [[ "$TIER" == premium ]]; then
+    ask WORKERS "Workers (queue mode)" "1"
+    ask WORKER_CONCURRENCY "Executions per worker at once" "10"
+    ask ALERT_EMAIL "E-mail for health alerts (blank: none)" "$OWNER_EMAIL"
+    ask ALERT_WEBHOOK "Chat webhook for health alerts: Slack, Discord, Teams (blank: none)" ""
+  fi
+  : "${WORKERS:=1}" "${WORKER_CONCURRENCY:=10}" "${KEEP_DAYS:=14}" "${PG_VERSION:=16}" "${REDIS_VERSION:=7}"
+  : "${CADDY_VERSION:=2}"
+  if [[ -z "${PUBLIC_IP:-}" ]]; then PUBLIC_IP="$(curl -4 -s --max-time 8 https://ifconfig.me || true)"; fi
+  [[ -n "${DB_PASSWORD:-}" ]] || DB_PASSWORD="$(rand 24)"
+  [[ -n "${ENCRYPTION_KEY:-}" ]] || ENCRYPTION_KEY="$(rand 32)"
+  [[ -n "${OWNER_PASSWORD:-}" ]] || OWNER_PASSWORD="$(owner_password)"
+}
+
+compose() { (cd "$BASE" && docker compose "$@"); }
+
+maintenance() { # maintenance on|off: the health check stays quiet while deploy, upgrade or restore work
+  install -d -m 700 "$STATE"
+  if [[ "$1" == on ]]; then touch "$STATE/maintenance"; trap 'rm -f "$STATE/maintenance"' EXIT
+  else rm -f "$STATE/maintenance"; fi
+}
+
+wait_for() { # wait_for SECONDS "description" command...
+  local secs="$1" what="$2"; shift 2
+  local i
+  for ((i = 0; i < secs; i += 5)); do "$@" >/dev/null 2>&1 && return 0; sleep 5; done
+  return 1
+}
+
+curl_n8n() { # curl_n8n PATH [curl args...]: n8n through Caddy on this server, by its name
+  local p="$1"; shift
+  local k=(); [[ "${TLS_MODE:-letsencrypt}" != internal ]] || k=(-k)
+  curl -s --max-time 15 --resolve "$N8N_HOST:443:127.0.0.1" "${k[@]}" "$@" "https://$N8N_HOST$p"
+}
+
+healthy() { [[ "$(curl_n8n /healthz -o /dev/null -w '%{http_code}')" == 200 ]]; }
+
+wait_ready() { # n8n over HTTPS, and in queue mode its workers too
+  wait_for "${1:-300}" n8n healthy || return 1
+  [[ "$TIER" != premium ]] || wait_for 180 worker worker_healthy
+}
+
+# --------------------------------------------------------------------- 1 preflight
+
+step_preflight() {
+  head1 "1/8 Pre-flight"
+  [[ $EUID -eq 0 ]] || die "Run as root (sudo)."
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  [[ "$ID" == ubuntu && "$VERSION_ID" =~ ^(22\.04|24\.04)$ ]] || die "Ubuntu 22.04 or 24.04 needed (found $ID $VERSION_ID)."
+  ok "Ubuntu $VERSION_ID"
+  case "$(uname -m)" in x86_64|aarch64) ok "$(uname -m)";; *) die "Unsupported CPU $(uname -m).";; esac
+  local ram disk need=1800
+  [[ "$TIER" == premium ]] && need=3500
+  ram=$(free -m | awk '/^Mem:/{print $2}'); disk=$(df -BG --output=avail / | tail -1 | tr -dc 0-9)
+  if (( ram >= need )); then ok "${ram} MB memory"; else warn "${ram} MB memory: $((need / 1000 + 1)) GB recommended for $TIER."; fi
+  if (( disk >= 20 )); then ok "${disk} GB free disk"
+  elif (( disk >= 8 )); then warn "${disk} GB free disk: enough to start; 20 GB recommended as executions and backups grow."
+  elif [[ -f "$CONF" ]]; then warn "Only ${disk} GB free disk: clean up soon (old backups in $BASE/backups, docker image prune)."
+  else die "Only ${disk} GB free disk (8 GB needed, 20 GB recommended)."; fi
+  curl -s --max-time 10 -o /dev/null https://download.docker.com || die "No HTTPS to the internet (Docker's packages)."
+  ok "Outbound HTTPS"
+  local busy
+  busy=$(ss -Htln '( sport = :80 or sport = :443 )' 2>/dev/null | grep -v docker-proxy || true)
+  if [[ -n "$busy" ]] && ! docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^n8n-caddy'; then
+    die "Ports 80/443 are already used by another program: $(ss -Htlnp '( sport = :80 or sport = :443 )' | awk '{print $6}' | sort -u | tr '\n' ' ')"
+  fi
+  ok "Ports 80 and 443 free for Caddy"
+  if [[ "$TLS_MODE" == letsencrypt ]]; then
+    local a
+    a=$(dig +short +time=3 +tries=2 A "$N8N_HOST" @1.1.1.1 2>/dev/null | grep -E '^[0-9.]+$' | tr '\n' ' ' || true)
+    if [[ " $a " == *" $PUBLIC_IP "* ]]; then
+      ok "DNS: $N8N_HOST → $PUBLIC_IP"
+    elif [[ "$FORCE" == 1 ]]; then
+      warn "DNS: $N8N_HOST → '${a:-nothing}', not $PUBLIC_IP (FORCE=1: going on; Let's Encrypt will fail until it does)."
+    else
+      say "DNS_MISSING=$N8N_HOST A $PUBLIC_IP"
+      die "DNS: $N8N_HOST points to '${a:-nothing}', not this server ($PUBLIC_IP). Add the A record, wait a few minutes, run again."
+    fi
+    local aaaa
+    aaaa=$(dig +short AAAA "$N8N_HOST" @1.1.1.1 2>/dev/null | head -1 || true)
+    [[ -z "$aaaa" ]] || warn "$N8N_HOST also has an IPv6 record ($aaaa): it must reach this server too, or remove it."
+  else
+    warn "Lab mode: a certificate from Caddy's own authority, no DNS needed."
+    grep -q " $N8N_HOST\$" /etc/hosts || echo "127.0.0.1 $N8N_HOST" >>/etc/hosts
+  fi
+}
+
+# --------------------------------------------------------------------- 2 host tools
+
+step_tools() {
+  head1 "2/8 Ansible on this server"
+  export DEBIAN_FRONTEND=noninteractive
+  if ! command -v ansible-playbook >/dev/null || ! command -v dig >/dev/null || ! command -v jq >/dev/null; then
+    apt-get update -qq >/dev/null
+    NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1 apt-get install -y -qq ansible-core dnsutils jq curl ca-certificates >/dev/null 2>&1 ||
+      die "Couldn't install ansible-core from Ubuntu's packages."
+  fi
+  ok "$(ansible-playbook --version | head -1 | sed 's/\[core /ansible-core /; s/\]//')"
+  install -d -m 755 "$LIB"
+  if [[ "$HERE" != "$LIB" ]]; then
+    rm -rf "$LIB/playbook"; cp -r "$HERE/playbook" "$LIB/"; install -m 755 "$HERE/n8n-host" "$LIB/n8n-host"
+    [[ -f "$HERE/README.md" ]] && install -m 644 "$HERE/README.md" "$LIB/README.md"
+  fi
+  ln -sf "$LIB/n8n-host" /usr/local/sbin/n8n-host
+  ok "n8n-host $TOOL_VERSION installed: sudo n8n-host …"
+}
+
+# --------------------------------------------------------------------- 3 configuration
+
+stable_version() { # n8n's latest stable version: the version tag with the same digest as "stable" (Docker Hub)
+  local d page v
+  d="$(curl -s --max-time 15 https://hub.docker.com/v2/repositories/n8nio/n8n/tags/stable | jq -r '.digest // empty')"
+  [[ -n "$d" ]] || return 1
+  for page in 1 2 3 4 5 6; do
+    v="$(curl -s --max-time 15 "https://hub.docker.com/v2/repositories/n8nio/n8n/tags?page_size=100&page=$page&ordering=last_updated" |
+      jq -r --arg d "$d" '.results[]? | select(.digest == $d) | .name' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)"
+    [[ -z "$v" ]] || { echo "$v"; return 0; }
+  done
+  return 1
+}
+
+resolve_versions() {
+  if [[ -z "${N8N_VERSION:-}" ]]; then
+    N8N_VERSION="$(stable_version || true)"
+    [[ -n "$N8N_VERSION" ]] || die "Couldn't read n8n's stable version from Docker Hub. Set N8N_VERSION (e.g. 2.47.3) and run again."
+    ok "n8n $N8N_VERSION (latest stable; pinned from now on: sudo n8n-host upgrade moves it)"
+  fi
+}
+
+write_vars() { # the playbook's answers, as JSON (root only, removed after the run)
+  local f="$1"
+  jq -n --arg tier "$TIER" --arg n8n_host "$N8N_HOST" --arg le_email "$LE_EMAIL" --arg tls_mode "$TLS_MODE" \
+    --arg server_tz "$SERVER_TZ" --arg ssh_allow "$SSH_ALLOW" --arg workers "$WORKERS" \
+    --arg worker_concurrency "$WORKER_CONCURRENCY" --arg keep_days "$KEEP_DAYS" --arg n8n_version "$N8N_VERSION" \
+    --arg pg_version "$PG_VERSION" --arg redis_version "$REDIS_VERSION" --arg caddy_version "$CADDY_VERSION" \
+    --arg db_password "$DB_PASSWORD" --arg encryption_key "$ENCRYPTION_KEY" --arg smtp_host "${SMTP_HOST:-}" \
+    --arg smtp_port "${SMTP_PORT:-587}" --arg smtp_user "${SMTP_USER:-}" --arg smtp_pass "${SMTP_PASS:-}" \
+    --arg smtp_sender "${SMTP_SENDER:-}" --arg alert_email "${ALERT_EMAIL:-}" --arg alert_webhook "${ALERT_WEBHOOK:-}" \
+    '$ARGS.named + {prune_hours: 336}' >"$f"
+  chmod 600 "$f"
+}
+
+step_config() {
+  head1 "3/8 Configuration"
+  install -d -m 711 "$BASE"; install -d -m 700 "$STATE" "$HANDOFF" "$BASE/backups"
+  install -d -m 750 -o root -g 1000 "$BASE/import"  # n8n (uid 1000 in its container) reads the workflows to import
+  chown root:1000 "$BASE"/import/* 2>/dev/null || true; chmod 640 "$BASE"/import/* 2>/dev/null || true
+  save_conf  # before anything else: the secrets made now are kept for every later run
+  ok "Answers saved in $CONF (root only); secrets made once and kept"
+  info "Package: $TIER · n8n at https://$N8N_HOST · certificate: $TLS_MODE"
+}
+
+# --------------------------------------------------------------------- 4 ansible
+
+step_ansible() {
+  head1 "4/8 Build the server (Ansible)"
+  local vars; vars="$(mktemp /root/.n8n-host-vars.XXXX.json)"
+  write_vars "$vars"
+  local failed=0
+  # every task's name as it runs; the whole output goes to the log
+  if ! ANSIBLE_NOCOLOR=1 ANSIBLE_RETRY_FILES_ENABLED=0 ANSIBLE_LOCALHOST_WARNING=false \
+       ANSIBLE_INVENTORY_UNPARSED_WARNING=false ANSIBLE_DEPRECATION_WARNINGS=false \
+       ansible-playbook -i localhost, -c local "$LIB/playbook/site.yml" -e "@$vars" 2>&1 | tee -a "$LOG" |
+       while IFS= read -r line; do
+         case "$line" in
+           "TASK ["*) printf '  %s·%s %s\n' "$C_DIM" "$C_0" "$(sed -E 's/^TASK \[(.*)\] \**$/\1/' <<<"$line")" ;;
+           fatal:*|ERROR*|"FAILED"*) printf '  %s✗%s %s\n' "$C_R" "$C_0" "${line:0:400}" ;;
+           localhost*ok=*) printf '  %s·%s %s\n' "$C_DIM" "$C_0" "$(tr -s ' ' <<<"$line")" ;;
+         esac
+       done; then
+    failed=1
+  fi
+  rm -f "$vars"
+  [[ $failed -eq 0 ]] || die "The playbook stopped (see the task above; the whole output is in $LOG)."
+  compose ps --status running --services 2>/dev/null | grep -qx n8n || die "n8n isn't running after the playbook."
+  ok "Server built by the playbook: Docker, firewall, n8n stack$( [[ $TIER != basic ]] && echo ", backup timer" || true)$( [[ $TIER == premium ]] && echo ", queue mode, health timer" || true)"
+}
+
+# --------------------------------------------------------------------- 5 first boot
+
+step_boot() {
+  head1 "5/8 n8n up"
+  if wait_for 300 "n8n" healthy; then
+    ok "n8n answers at https://$N8N_HOST/healthz"
+  else
+    compose logs --tail 40 n8n caddy || true
+    die "n8n didn't answer over HTTPS within 5 minutes."
+  fi
+  local shows="" i
+  for ((i = 0; i < 40; i++)); do  # /healthz answers before the rest of n8n's API is ready
+    shows="$(curl_n8n /rest/settings | jq -r '.data.userManagement.showSetupOnFirstLoad | tostring' 2>/dev/null || true)"
+    [[ "$shows" == true || "$shows" == false ]] && break
+    sleep 3
+  done
+  case "$shows" in
+    true)
+      local body code
+      body="$(jq -n --arg e "$OWNER_EMAIL" --arg f "$OWNER_FIRST" --arg l "$OWNER_LAST" --arg p "$OWNER_PASSWORD" \
+        '{email: $e, firstName: $f, lastName: $l, password: $p}')"
+      code="$(curl_n8n /rest/owner/setup -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' --data-binary @- <<<"$body")"
+      [[ "$code" == 200 ]] || die "n8n refused the owner account (HTTP $code)."
+      date -u +%FT%TZ >"$STATE/owner"
+      ok "Owner account made: $OWNER_EMAIL" ;;
+    false) ok "Owner account already set up" ;;
+    *) die "n8n's API didn't answer (https://$N8N_HOST/rest/settings)." ;;
+  esac
+  if [[ "$TIER" == premium ]]; then
+    if wait_for 180 worker worker_healthy; then ok "Queue mode: $WORKERS worker(s) ready"
+    else warn "The worker isn't healthy yet (sudo n8n-host verify checks it again)."; fi
+  fi
+  cmd_import quiet
+}
+
+# --------------------------------------------------------------------- 6 backups
+
+step_backups() {
+  head1 "6/8 Backups"
+  if [[ "$TIER" == basic ]]; then
+    info "Basic: no nightly backups (sudo n8n-host backup makes one whenever you want)."
+    return 0
+  fi
+  "$BASE/backup.sh" | sed 's/^/  · /'
+  ok "First backup taken; nightly at 02:30 UTC, kept $KEEP_DAYS days"
+  cmd_restore_test
+}
+
+# --------------------------------------------------------------------- 7 verify
+
+K=()  # curl's -k in lab mode (Caddy's own authority)
+https_code() { curl -s --max-time 10 --resolve "$N8N_HOST:443:127.0.0.1" "${K[@]}" -o /dev/null -w '%{http_code}' "https://$N8N_HOST$1"; }
+c_ready()    { [[ "$(https_code /healthz/readiness)" == 200 ]]; }
+c_trusted()  { curl -s --max-time 10 --resolve "$N8N_HOST:443:127.0.0.1" -o /dev/null "https://$N8N_HOST/healthz"; }
+c_dns()      { dig +short A "$N8N_HOST" @1.1.1.1 | grep -qx "$PUBLIC_IP"; }
+c_lab_cert() { echo | openssl s_client -connect 127.0.0.1:443 -servername "$N8N_HOST" 2>/dev/null | openssl x509 -noout -subject | grep -q .; }
+c_redirect() { curl -s --max-time 10 --resolve "$N8N_HOST:80:127.0.0.1" -o /dev/null -w '%{http_code} %{redirect_url}' "http://$N8N_HOST/" | grep -Eq '^30[0-9] https://'; }
+c_private()  { ! ss -Htln | awk '{print $4}' | grep -Eq '^(0\.0\.0\.0|\[::\]|\*):(5432|5678|6379)$'; }
+c_firewall() { ufw status | grep -q 'Status: active' && ! ufw status | grep ALLOW | grep -Evq '^(22|80|443)(/tcp|/udp)? '; }
+c_owner()    { [[ "$(curl_n8n /rest/settings | jq -r .data.userManagement.showSetupOnFirstLoad)" == false ]]; }
+c_key()      { grep -qF "N8N_ENCRYPTION_KEY='$ENCRYPTION_KEY'" "$BASE/.env"; }
+c_backup()   { local f; f="$(cat "$STATE/last-backup")"; (( $(date -u +%s) - $(date -u -d "$f" +%s) < 108000 )); }
+c_restore()  { grep -q '^passed' "$STATE/restore-test"; }
+c_redis()    { compose exec -T redis redis-cli ping | grep -q PONG; }
+
+step_verify() {
+  head1 "7/8 Verification"
+  [[ "$TLS_MODE" == internal ]] && K=(-k)
+  local pass=0 total=0
+  check() { # check "description" command...
+    local d="$1"; shift; total=$((total + 1))
+    if "$@" >/dev/null 2>&1; then ok "$d"; pass=$((pass + 1)); else fail "$d"; fi
+  }
+  local running; running="$(compose ps --status running --services 2>/dev/null || true)"
+  local s want=(postgres n8n caddy); [[ "$TIER" == premium ]] && want+=(redis n8n-worker)
+  for s in "${want[@]}"; do check "$s running" grep -qx "$s" <<<"$running"; done
+  check "n8n answers over HTTPS (https://$N8N_HOST/healthz)" healthy
+  check "n8n's database is ready (/healthz/readiness)" c_ready
+  if [[ "$TLS_MODE" == letsencrypt ]]; then
+    check "Trusted HTTPS certificate for $N8N_HOST (Let's Encrypt)" c_trusted
+    check "DNS: $N8N_HOST → $PUBLIC_IP" c_dns
+  else
+    check "HTTPS certificate for $N8N_HOST (lab: Caddy's own authority)" c_lab_cert
+  fi
+  check "HTTP redirects to HTTPS" c_redirect
+  check "PostgreSQL, n8n and Redis not reachable from outside (only 80 and 443 are)" c_private
+  check "Firewall on: SSH, HTTP and HTTPS only" c_firewall
+  check "Owner account set up" c_owner
+  check "Encryption key kept outside the container (host.conf and .env agree)" c_key
+  if [[ "$TIER" != basic ]]; then
+    check "Nightly backup timer on" systemctl is-active --quiet n8n-backup.timer
+    check "A backup from the last 30 hours" c_backup
+    check "Restore test passed" c_restore
+  fi
+  if [[ -n "${SMTP_HOST:-}" ]]; then
+    check "SMTP login for n8n's e-mails ($SMTP_HOST:$SMTP_PORT)" smtp_login
+  fi
+  if [[ "$TIER" == premium ]]; then
+    check "Queue mode: Redis answers" c_redis
+    check "Queue mode: $WORKERS worker(s) healthy" worker_healthy
+    check "Health-check timer on" systemctl is-active --quiet n8n-monitor.timer
+    check "Health check passes now" "$BASE/monitor.sh"
+  fi
+  say ""; say "  Result: ${pass}/${total} checks passed."
+  echo "$pass/$total" >"$STATE/verify"
+  [[ $pass -eq $total ]]
+}
+
+worker_healthy() {
+  local n
+  n=$(compose ps --status running -q n8n-worker 2>/dev/null | wc -l)
+  (( n >= WORKERS )) || return 1
+  compose exec -T n8n-worker node -e "fetch('http://127.0.0.1:5678/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+}
+
+smtp_login() { # log in to the SMTP server (and send a test e-mail to $1)
+  TO="${1:-}" python3 - <<'PY'
+import os, smtplib, ssl, sys
+from email.message import EmailMessage
+h, port = os.environ["SMTP_HOST"], int(os.environ.get("SMTP_PORT") or 587)
+ctx = ssl.create_default_context()
+s = smtplib.SMTP_SSL(h, port, context=ctx, timeout=20) if port == 465 else smtplib.SMTP(h, port, timeout=20)
+s.ehlo()
+if port != 465 and s.has_extn("starttls"):  # 587, 25, 2525: STARTTLS whenever the server offers it
+    s.starttls(context=ctx)
+    s.ehlo()
+if os.environ.get("SMTP_USER"):
+    s.login(os.environ["SMTP_USER"], os.environ.get("SMTP_PASS", ""))
+if os.environ.get("TO"):
+    m = EmailMessage()
+    m["Subject"], m["From"], m["To"] = "n8n's e-mail works", os.environ.get("SMTP_SENDER") or os.environ["SMTP_USER"], os.environ["TO"]
+    m.set_content("n8n can send its own e-mails (invitations, password resets) through this server.")
+    s.send_message(m)
+s.quit()
+PY
+}
+export SMTP_HOST SMTP_PORT SMTP_USER SMTP_PASS SMTP_SENDER 2>/dev/null || true
+
+# --------------------------------------------------------------------- 8 report
+
+step_report() {
+  head1 "8/8 Handover report"
+  local f="$HANDOFF/server-report.md" n8nv checks
+  n8nv="$(compose exec -T n8n n8n --version 2>/dev/null | tail -1 | tr -dc '0-9.' || echo "$N8N_VERSION")"
+  checks="$(cat "$STATE/verify" 2>/dev/null || echo '?')"
+  {
+    echo "# n8n server report: $N8N_HOST"
+    echo
+    echo "Made by n8n-host $TOOL_VERSION on $(date -u '+%F %H:%M UTC')."
+    echo
+    echo "| | |"; echo "|---|---|"
+    echo "| Address | https://$N8N_HOST |"
+    echo "| Server | $PUBLIC_IP, $(. /etc/os-release; echo "$PRETTY_NAME"), $(uname -m) |"
+    echo "| Package | $TIER |"
+    echo "| n8n | $n8nv |"
+    echo "| PostgreSQL | $PG_VERSION |"
+    [[ "$TIER" == premium ]] && echo "| Queue mode | Redis $REDIS_VERSION, $WORKERS worker(s), $WORKER_CONCURRENCY executions each |"
+    echo "| Certificate | $([[ $TLS_MODE == letsencrypt ]] && echo "Let's Encrypt, renewed by Caddy" || echo "lab: Caddy's own authority") |"
+    echo "| Time zone | $SERVER_TZ |"
+    echo "| Checks | $checks |"
+    echo "| Owner | $OWNER_EMAIL |"
+    [[ "$TIER" != basic ]] && echo "| Backups | nightly 02:30 UTC, kept $KEEP_DAYS days, $BASE/backups; restore test: $(cut -d' ' -f1- "$STATE/restore-test" 2>/dev/null || echo 'not run') |"
+    [[ -n "${SMTP_HOST:-}" ]] && echo "| n8n's e-mails | $SMTP_HOST:$SMTP_PORT as $SMTP_USER |"
+    [[ "$TIER" == premium ]] && echo "| Health alerts | every 5 min → ${ALERT_EMAIL:-no e-mail}${ALERT_WEBHOOK:+ and a chat webhook} |"
+    echo "| Workflows imported | $(cat "$STATE/imported" 2>/dev/null || echo 0) |"
+    echo
+    echo "## Containers"; echo; echo '```'; compose ps --format 'table {{.Service}}\t{{.Image}}\t{{.Status}}' 2>/dev/null; echo '```'
+  } >"$f"
+  chmod 600 "$f"
+  {
+    echo "# n8n owner login: $N8N_HOST"
+    echo
+    echo "| | |"; echo "|---|---|"
+    echo "| Address | https://$N8N_HOST |"
+    echo "| E-mail | $OWNER_EMAIL |"
+    echo "| Password | \`$OWNER_PASSWORD\` |"
+    echo
+    echo "Sign in, then change the password: your initials → Settings → Personal → Change password."
+    echo "Also keep the encryption key below somewhere safe (a password manager): with a backup, it brings back every"
+    echo "credential your workflows use."
+    echo
+    echo "| Encryption key | \`$ENCRYPTION_KEY\` |"
+    echo "|---|---|"
+  } >"$HANDOFF/owner-login.md"
+  chmod 600 "$HANDOFF/owner-login.md"
+  ok "Report: $f"
+  ok "Owner login and encryption key: $HANDOFF/owner-login.md (root only; hand it over privately)"
+}
+
+# --------------------------------------------------------------------- commands
+
+cmd_import() { # import every workflow file in $BASE/import (JSON: one workflow, or an array of them)
+  local quiet="${1:-}" n=0 f
+  shopt -s nullglob
+  local files=("$BASE"/import/*.json)
+  shopt -u nullglob
+  if ((${#files[@]} == 0)); then [[ -n "$quiet" ]] || info "No workflow files in $BASE/import."; return 0; fi
+  for f in "${files[@]}"; do
+    if compose exec -T -u node n8n n8n import:workflow --input="/import/$(basename "$f")" >/dev/null 2>&1; then
+      n=$((n + $(jq 'if type == "array" then length else 1 end' "$f")))
+      ok "Imported $(basename "$f")"
+    else
+      fail "Couldn't import $(basename "$f")"
+    fi
+  done
+  local total
+  total=$(compose exec -T postgres psql -U n8n -d n8n -tAc 'select count(*) from workflow_entity' 2>/dev/null | tr -dc 0-9)
+  echo "$n" >"$STATE/imported"
+  ok "Workflows in n8n now: ${total:-?}"
+}
+
+cmd_restore_test() { # restore the latest backup into a scratch database: it must hold what the backup recorded
+  local latest tmp want restored
+  latest="$(ls -t "$BASE"/backups/n8n-*.tar.gz 2>/dev/null | head -1)"
+  [[ -n "$latest" ]] || die "No backup yet: sudo n8n-host backup"
+  tmp="$(mktemp -d)"; tar -C "$tmp" -xzf "$latest" ./n8n.dump ./counts 2>/dev/null || tar -C "$tmp" -xzf "$latest" ./n8n.dump
+  want="$(cat "$tmp/counts" 2>/dev/null || true)"
+  compose exec -T postgres psql -q -U n8n -d postgres -c 'DROP DATABASE IF EXISTS n8n_restore_test' >/dev/null 2>&1
+  compose exec -T postgres psql -q -U n8n -d postgres -c 'CREATE DATABASE n8n_restore_test' >/dev/null
+  compose exec -T postgres pg_restore -U n8n -d n8n_restore_test --no-owner <"$tmp/n8n.dump" >/dev/null 2>&1 || true
+  rm -rf "$tmp"
+  restored="$(compose exec -T postgres psql -U n8n -d n8n_restore_test -tAc "select (select count(*) from workflow_entity)||'/'||(select count(*) from credentials_entity)||'/'||(select count(*) from \"user\")" 2>/dev/null | tr -dc '0-9/')"
+  compose exec -T postgres psql -q -U n8n -d postgres -c 'DROP DATABASE IF EXISTS n8n_restore_test' >/dev/null 2>&1
+  [[ -n "$want" ]] || want="$restored"  # a backup made before n8n-host 1.0 recorded nothing: a full restore is the test
+  if [[ -n "$restored" && "$restored" == "$want" ]]; then
+    echo "passed $(date -u +%F) $(basename "$latest") (workflows/credentials/users $restored)" >"$STATE/restore-test"
+    ok "Restore test passed: $(basename "$latest") brings back $restored workflows/credentials/users, as recorded"
+  else
+    echo "failed $(date -u +%F) $(basename "$latest") recorded $want restored ${restored:-nothing}" >"$STATE/restore-test"
+    fail "Restore test failed: the backup recorded $want, the scratch database got '${restored:-nothing}'"
+    return 1
+  fi
+}
+
+cmd_restore() { # restore [file]: safety backup → stop n8n → database and n8n's folder from the backup → start → verify
+  load_conf
+  local f="${1:-$(ls -t "$BASE"/backups/n8n-*.tar.gz 2>/dev/null | head -1)}"
+  [[ -f "$f" ]] || die "No backup file '$f'."
+  [[ "$ASSUME_YES" == 1 ]] || { [[ -t 0 ]] && read -r -p "  Restore $(basename "$f")? The current data is backed up first. [y/N]: " a && [[ "$a" =~ ^[Yy] ]]; } || die "Cancelled."
+  head1 "Restore $(basename "$f")"
+  maintenance on
+  "$BASE/backup.sh" | sed 's/^/  · safety /'
+  local tmp; tmp="$(mktemp -d)"; tar -C "$tmp" -xzf "$f"
+  local stop=(n8n); [[ "$TIER" != premium ]] || stop+=(n8n-worker)
+  compose stop "${stop[@]}" >/dev/null
+  compose exec -T postgres psql -q -U n8n -d postgres -c 'DROP DATABASE n8n WITH (FORCE)' >/dev/null
+  compose exec -T postgres psql -q -U n8n -d postgres -c 'CREATE DATABASE n8n' >/dev/null
+  compose exec -T postgres pg_restore -U n8n -d n8n --no-owner <"$tmp/n8n.dump" >/dev/null 2>&1 || true
+  if [[ -d "$tmp/n8n-folder" ]]; then
+    compose cp "$tmp/n8n-folder/." n8n:/home/node/.n8n >/dev/null 2>&1
+    # docker cp brings the files as root: hand them back to n8n's user, or n8n can't read its own config
+    compose run --rm --no-deps -T -u root --entrypoint chown n8n -R 1000:1000 /home/node/.n8n >/dev/null 2>&1
+  fi
+  rm -rf "$tmp"
+  compose up -d >/dev/null
+  wait_ready 300 || die "n8n didn't come back after the restore."
+  ok "Restored $(basename "$f")"
+  maintenance off
+  step_verify || true
+}
+
+cmd_upgrade() { # upgrade [version]: backup → pin the new version → pull → up → verify
+  load_conf
+  local to="${1:-}"
+  if [[ -z "$to" ]]; then
+    docker pull -q docker.n8n.io/n8nio/n8n:stable >/dev/null
+    to="$(docker run --rm --entrypoint n8n docker.n8n.io/n8nio/n8n:stable --version | tail -1 | tr -dc '0-9.')"
+  fi
+  head1 "Upgrade n8n $N8N_VERSION → $to"
+  [[ "$to" != "$N8N_VERSION" ]] || { ok "Already on $to."; return 0; }
+  local from="$N8N_VERSION"
+  maintenance on
+  "$BASE/backup.sh" | sed 's/^/  · /'
+  cmd_restore_test || die "The backup before the upgrade didn't pass its restore test: not upgrading."
+  N8N_VERSION="$to"; save_conf
+  step_ansible
+  wait_ready 600 || die "n8n $to didn't come up. Go back: N8N_VERSION=<old> sudo n8n-host deploy, then restore the backup above."
+  ok "n8n $to is running"
+  maintenance off
+  docker rmi "docker.n8n.io/n8nio/n8n:$from" >/dev/null 2>&1 && info "Removed n8n $from's image (the backup above can bring it back)." || true
+  step_verify || true
+  step_report
+}
+
+cmd_status() {
+  load_conf
+  head1 "n8n on $N8N_HOST"
+  compose ps --format 'table {{.Service}}\t{{.Image}}\t{{.Status}}' 2>/dev/null || true
+  info "Pinned n8n version: $N8N_VERSION"
+  if [[ "$TLS_MODE" == letsencrypt ]]; then
+    info "Certificate until: $(echo | openssl s_client -connect 127.0.0.1:443 -servername "$N8N_HOST" 2>/dev/null | openssl x509 -noout -enddate | cut -d= -f2)"
+  fi
+  info "Last backup: $(cat "$STATE/last-backup" 2>/dev/null || echo none)"
+  info "Restore test: $(cat "$STATE/restore-test" 2>/dev/null || echo 'not run')"
+  info "Last checks: $(cat "$STATE/verify" 2>/dev/null || echo 'not run')"
+  info "Disk: $(df -h --output=pcent,avail / | tail -1 | awk '{print $1" used, "$2" free"}')"
+}
+
+cmd_deploy() {
+  collect_answers
+  step_preflight
+  maintenance on
+  step_tools
+  resolve_versions
+  step_config
+  step_ansible
+  step_boot
+  step_backups
+  maintenance off  # the last check of verify is the health check itself
+  step_verify || warn "Not every check passed yet (see above)."
+  step_report
+  say ""; say "  Done: https://$N8N_HOST"
+}
+
+usage() { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; }
+
+main() {
+  local cmd="${1:-help}"; shift || true
+  case "$cmd" in
+    deploy) cmd_deploy ;;
+    verify) load_conf; [[ $EUID -eq 0 ]] || die "Run as root."; step_verify ;;
+    status) cmd_status ;;
+    report) load_conf; step_report ;;
+    backup) load_conf; "$BASE/backup.sh" ;;
+    restore-test) load_conf; cmd_restore_test ;;
+    restore) cmd_restore "$@" ;;
+    upgrade) cmd_upgrade "$@" ;;
+    import) load_conf; cmd_import ;;
+    alert-test) load_conf; [[ "$TIER" == premium ]] || die "Health alerts come with Premium."; "$BASE/monitor.sh" --test ;;
+    smtp-test) load_conf; [[ -n "${SMTP_HOST:-}" ]] || die "No SMTP server set."; export SMTP_HOST SMTP_PORT SMTP_USER SMTP_PASS SMTP_SENDER; smtp_login "${1:-}" && ok "SMTP login works${1:+, test e-mail sent to $1}" ;;
+    version|--version) echo "n8n-host $TOOL_VERSION" ;;
+    help|-h|--help) usage ;;
+    *) usage; exit 2 ;;
+  esac
+}
+
+main "$@"

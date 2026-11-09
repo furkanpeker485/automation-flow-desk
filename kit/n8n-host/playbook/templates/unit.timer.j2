@@ -1,0 +1,10 @@
+[Unit]
+Description={{ item.what }}
+
+[Timer]
+OnCalendar={{ item.when_ }}
+Persistent=true
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

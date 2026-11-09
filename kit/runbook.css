@@ -1,0 +1,18 @@
+@import url("https://fonts.googleapis.com/css2?family=Geist:wght@400;600&family=Geist+Mono:wght@400;500&display=block");
+@page { size: A4; margin: 18mm 16mm; }
+body { font-family: "Geist", -apple-system, sans-serif; font-size: 11pt; line-height: 1.5; color: #1d1f23; max-width: 100%; }
+h1 { font-size: 22pt; margin: 0 0 4pt; letter-spacing: -0.02em; }
+h1 + p { color: #6e6a62; margin-top: 0; }
+h2 { font-size: 14pt; margin: 20pt 0 6pt; padding-top: 6pt; border-top: 1px solid #e2dbce; }
+h3 { font-size: 11.5pt; margin: 14pt 0 4pt; }
+code { font-family: "Geist Mono", ui-monospace, monospace; font-size: 9.5pt; background: #f1ece2; padding: 1px 4px; border-radius: 3px; }
+pre { background: #14171c; color: #e3e6ea; padding: 9pt 11pt; border-radius: 6px; overflow: hidden; white-space: pre-wrap; }
+pre code { background: none; color: inherit; padding: 0; }
+table { border-collapse: collapse; width: 100%; margin: 6pt 0; font-size: 10pt; page-break-inside: avoid; }
+th, td { text-align: left; border-bottom: 1px solid #e2dbce; padding: 5pt 8pt 5pt 0; vertical-align: top; }
+th { font-size: 8.5pt; text-transform: uppercase; letter-spacing: .06em; color: #6e6a62; }
+img { max-width: 100%; }
+figure.rb-fig { margin: 10pt 0 14pt; break-inside: avoid; }
+figure.rb-fig svg { display: block; width: 100%; height: auto; }
+figure.rb-fig figcaption { font-size: 9pt; color: #6e6a62; margin-top: 4pt; }
+h2, h3 { break-after: avoid; }

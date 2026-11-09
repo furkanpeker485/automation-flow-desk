@@ -1,0 +1,4 @@
+textual==8.2.8
+cryptography==50.0.2
+keyring==25.7.0
+markdown==3.9

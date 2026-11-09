@@ -1,0 +1,20 @@
+# Caddy: HTTPS for n8n ({{ 'a certificate from Caddy\'s own authority: lab mode' if tls_mode == 'internal' else 'Let\'s Encrypt, renewed by Caddy itself' }}).
+{
+	email {{ le_email }}
+}
+
+{{ n8n_host }} {
+{% if tls_mode == 'internal' %}
+	tls internal
+{% endif %}
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+	reverse_proxy n8n:5678 {
+		flush_interval -1
+	}
+}

@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# n8n's health check, written by n8n-host (Premium): every 5 minutes. When something goes wrong it alerts
+# ({{ 'e-mail to ' + alert_email if alert_email else '' }}{{ ' and ' if alert_email and alert_webhook else '' }}{{ 'a chat webhook' if alert_webhook else '' }}{{ 'nowhere yet: set ALERT_EMAIL or ALERT_WEBHOOK in host.conf' if not (alert_email or alert_webhook) else '' }}), and again once it's fixed.
+#   /opt/n8n/monitor.sh           check now (prints what's wrong; exit 1 when something is)
+#   /opt/n8n/monitor.sh --test    send a test alert
+set -uo pipefail
+BASE=/opt/n8n
+STATE="$BASE/.state/monitor"
+HOST={{ n8n_host }}
+install -d -m 700 "$BASE/.state"
+# shellcheck disable=SC1091
+. "$BASE/host.conf"
+cd "$BASE"
+
+alert() { # alert SUBJECT BODY
+  local subject="$1" body="$2"
+  if [ -n "${ALERT_EMAIL:-}" ] && [ -n "${SMTP_HOST:-}" ]; then
+    SUBJECT="$subject" BODY="$body" python3 - <<'PY' || echo "! The alert e-mail couldn't be sent." >&2
+import os, smtplib, ssl
+from email.message import EmailMessage
+m = EmailMessage()
+m["Subject"], m["From"], m["To"] = os.environ["SUBJECT"], os.environ.get("SMTP_SENDER") or os.environ["SMTP_USER"], os.environ["ALERT_EMAIL"]
+m.set_content(os.environ["BODY"])
+port = int(os.environ.get("SMTP_PORT") or 587)
+ctx = ssl.create_default_context()
+s = smtplib.SMTP_SSL(os.environ["SMTP_HOST"], port, context=ctx, timeout=20) if port == 465 else smtplib.SMTP(os.environ["SMTP_HOST"], port, timeout=20)
+s.ehlo()
+if port != 465 and s.has_extn("starttls"):  # 587, 25, 2525: STARTTLS whenever the server offers it
+    s.starttls(context=ctx)
+    s.ehlo()
+if os.environ.get("SMTP_USER"):
+    s.login(os.environ["SMTP_USER"], os.environ.get("SMTP_PASS", ""))
+s.send_message(m)
+s.quit()
+PY
+  fi
+  if [ -n "${ALERT_WEBHOOK:-}" ]; then
+    jq -n --arg t "$subject"$'\n'"$body" '{text: $t, content: $t}' |
+      curl -s -o /dev/null --max-time 15 -H 'Content-Type: application/json' -d @- "$ALERT_WEBHOOK" ||
+      echo "! The webhook alert couldn't be sent." >&2
+  fi
+}
+export SMTP_HOST SMTP_PORT SMTP_USER SMTP_PASS SMTP_SENDER ALERT_EMAIL
+
+if [ "${1:-}" = "--test" ]; then
+  alert "n8n on $HOST: test alert" "This is a test from n8n's health check on $HOST. Alerts reach you here."
+  echo "Test alert sent."
+  exit 0
+fi
+
+# n8n-host deploy, upgrade and restore mark a maintenance window: no alerts while they work (at most 30 minutes)
+if [ -f "$BASE/.state/maintenance" ] && [ $(( $(date +%s) - $(stat -c %Y "$BASE/.state/maintenance") )) -lt 1800 ]; then
+  echo "Maintenance in progress: not checking."
+  exit 0
+fi
+
+problems=()
+running=$(docker compose ps --status running --services 2>/dev/null)
+for s in postgres n8n caddy{{ ' redis n8n-worker' if premium else '' }}; do
+  grep -qx "$s" <<<"$running" || problems+=("$s isn't running")
+done
+code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 --resolve "$HOST:443:127.0.0.1" {{ '-k ' if tls_mode == 'internal' else '' }}"https://$HOST/healthz")
+[ "$code" = 200 ] || problems+=("n8n doesn't answer over HTTPS (HTTP $code)")
+{% if premium %}
+docker compose exec -T n8n-worker node -e "fetch('http://127.0.0.1:5678/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" \
+  >/dev/null 2>&1 || problems+=("the worker isn't healthy: executions wait in the queue")
+{% endif %}
+disk=$(df --output=pcent / | tail -1 | tr -dc 0-9)
+[ "${disk:-0}" -lt 85 ] || problems+=("the disk is ${disk}% full")
+mem=$(free | awk '/^Mem:/{printf "%d", ($2-$7)*100/$2}')
+[ "${mem:-0}" -lt 92 ] || problems+=("memory is ${mem}% used")
+{% if backups %}
+last=$(cat "$BASE/.state/last-backup" 2>/dev/null || true)
+if [ -z "$last" ] || [ $(( $(date -u +%s) - $(date -u -d "$last" +%s) )) -gt $(( 30 * 3600 )) ]; then
+  problems+=("no backup in the last 30 hours")
+fi
+{% endif %}
+{% if tls_mode != 'internal' %}
+end=$(echo | timeout 10 openssl s_client -connect 127.0.0.1:443 -servername "$HOST" 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
+if [ -n "$end" ]; then
+  days=$(( ($(date -d "$end" +%s) - $(date +%s)) / 86400 ))
+  [ "$days" -ge 14 ] || problems+=("the HTTPS certificate expires in $days days")
+fi
+{% endif %}
+
+now=$(printf '%s\n' "${problems[@]}")
+prev=$(cat "$STATE" 2>/dev/null || true)
+if [ "$now" != "$prev" ]; then
+  if [ -n "$now" ]; then
+    alert "n8n on $HOST: needs attention" "$(printf 'Found at %s:\n' "$(date -u '+%F %H:%M UTC')"; printf -- '- %s\n' "${problems[@]}")"
+  else
+    alert "n8n on $HOST: all good again" "Everything is back to normal at $(date -u '+%F %H:%M UTC')."
+  fi
+  printf '%s' "$now" >"$STATE"
+fi
+if [ -n "$now" ]; then printf -- '! %s\n' "${problems[@]}"; exit 1; fi
+echo "All good."

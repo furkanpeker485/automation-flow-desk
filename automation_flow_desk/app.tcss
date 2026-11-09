@@ -1,0 +1,71 @@
+/* Turnkey Flows · Automation-Flow Desk — the brand's amber on a deep night background. */
+$tf-amber: #f2a93b;
+$tf-amber-deep: #c9821c;
+$tf-night: #0f1114;
+$tf-panel: #171a1f;
+$tf-line: #2a2f37;
+$tf-text: #ece8e1;
+$tf-muted: #9aa3ad;
+$tf-good: #43b581;
+$tf-warn: #e8b04a;
+$tf-bad: #e5534b;
+
+Screen { background: $tf-night; color: $tf-text; }
+
+#brand { height: 3; padding: 0 2; background: $tf-panel; border-bottom: tall $tf-line; }
+#brand-mark { width: auto; color: $tf-amber; text-style: bold; content-align: left middle; height: 3; }
+#brand-name { width: 1fr; content-align: left middle; height: 3; padding-left: 1; }
+#brand-stats { width: auto; color: $tf-muted; content-align: right middle; height: 3; }
+
+#body { height: 1fr; }
+
+#sidebar { width: 34; background: $tf-panel; border-right: tall $tf-line; }
+#sidebar-title { color: $tf-muted; padding: 1 2 0 2; text-style: bold; }
+#orders { height: 1fr; background: $tf-panel; }
+#orders > ListItem { padding: 0 1 1 2; background: $tf-panel; }
+#orders > ListItem.-highlight { background: #232831; }
+.order-name { text-style: bold; }
+.order-meta { color: $tf-muted; }
+.order-steps { height: 1; }
+#new-order { margin: 1 2; width: 1fr; }
+
+#main { padding: 1 2; }
+#empty { color: $tf-muted; padding: 4 2; }
+#order-title { text-style: bold; color: $tf-text; }
+#order-sub { color: $tf-muted; margin-bottom: 1; }
+
+#stepper { height: 5; margin-bottom: 1; }
+.step { width: 1fr; height: 5; }
+.dot { width: 100%; content-align: center middle; height: 3; text-style: bold; }
+.step-label { width: 100%; content-align: center middle; height: 1; color: $tf-muted; }
+.step-state { width: 100%; content-align: center middle; height: 1; }
+
+#actions { height: 3; margin-bottom: 1; }
+#actions Button { margin-right: 1; }
+Button { border: none; height: 3; min-width: 10; background: #232831; color: $tf-text; }
+Button:hover { background: #2d333d; }
+Button.-primary { background: $tf-amber; color: #1a1206; text-style: bold; }
+Button.-primary:hover { background: $tf-amber-deep; }
+
+#lower { height: 1fr; }
+#left-col { width: 1fr; }
+#findings { height: auto; max-height: 14; border: round $tf-line; padding: 0 1; margin-bottom: 1; background: $tf-panel; }
+#messages-box { height: 1fr; border: round $tf-line; background: $tf-panel; }
+#msg-bar { height: 3; padding: 0 1; }
+#msg-count { width: 7; height: 3; content-align: center middle; color: $tf-muted; }
+#msg-bar Button { min-width: 5; width: 5; }
+#msg-bar #copy { width: 10; }
+#msg-title { width: 1fr; content-align: left middle; height: 3; color: $tf-amber; text-style: bold; text-wrap: nowrap; text-overflow: ellipsis; }
+#message { height: 1fr; border: none; background: $tf-panel; }
+#log-box { width: 1fr; margin-left: 1; border: round $tf-line; background: #0b0d10; }
+#log { background: #0b0d10; }
+
+/* the order form */
+OrderForm { align: center middle; background: rgba(5, 6, 8, 0.75); }
+#form { width: 92; height: 90%; border: round $tf-amber; background: $tf-panel; padding: 1 2; }
+#form-title { color: $tf-amber; text-style: bold; margin-bottom: 1; }
+.field-label { color: $tf-muted; margin-top: 1; }
+#form Input, #form Select, #form TextArea { background: #0f1216; border: tall $tf-line; }
+#form TextArea { height: 4; }
+#form-buttons { height: 3; margin-top: 1; dock: bottom; }
+#form-buttons Button { margin-right: 1; }
