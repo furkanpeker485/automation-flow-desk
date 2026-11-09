@@ -136,14 +136,18 @@ def parse(text: str, questions: dict = None) -> dict:
         elif field == "smtp":
             if _no(a):
                 continue
-            hosts = [m.group(0).lower() for m in HOST.finditer(a)]
             emails = EMAIL.findall(a)
-            host = next((h for h in hosts if not any(h in e for e in emails)), "")
+            rest = EMAIL.sub(" ", a)  # an e-mail's domain is never the server
+            ip = IPV4.search(rest)
+            hosts = [m.group(0).lower() for m in HOST.finditer(rest)]
+            host = (ip.group(0) if ip and (not hosts or rest.find(ip.group(0)) < rest.find(hosts[0])) else
+                     hosts[0] if hosts else "")
             if host:
                 out["smtp_host"] = host
-            port = re.search(r"\b(25|465|587|2525)\b", a)
-            if port:
-                out["smtp_port"] = port.group(1)
+                after = rest[rest.find(host) + len(host):] if host in rest else rest
+                port = re.search(r"(?:^|[\s:,;])(\d{2,5})\b", after)
+                if port and 1 <= int(port.group(1)) <= 65535:
+                    out["smtp_port"] = port.group(1)
             u = re.search(r"user(?:name)?\s*[:=]?\s*(\S+)", a, re.I)
             if u:
                 out["smtp_user"] = u.group(1).strip(",;")

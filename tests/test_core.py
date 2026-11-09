@@ -465,3 +465,13 @@ def test_the_form_reads_a_fiverr_reply_when_fiverr_is_picked():
             assert form.query_one("#f-n8n_host").value == "automations.kestrel.example"
             assert form.query_one("#f-server_ip").value == "203.0.113.10"
     asyncio.run(go())
+
+
+@pytest.mark.parametrize("answer,host,port", [
+    ("smtp.office365.com 587, user n8n@kestrel.example", "smtp.office365.com", "587"),
+    ("192.168.252.15 1025, user lab, sender n8n@example.com", "192.168.252.15", "1025"),
+    ("mail.kestrel.example:465 as n8n@kestrel.example", "mail.kestrel.example", "465"),
+])
+def test_the_smtp_answer_gives_its_server_and_port(answer, host, port):
+    f = intake.parse("SMTP for n8n's own e-mails: server, port, user and sender address?\n" + answer + "\n")
+    assert (f["smtp_host"], f["smtp_port"]) == (host, port)
